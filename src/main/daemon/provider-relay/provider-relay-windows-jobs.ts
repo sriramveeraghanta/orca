@@ -6,7 +6,18 @@ import {
   readWindowsProcessCreationTime,
   readWindowsProcessIdentityTableFresh
 } from '../../windows/windows-process-table'
-import { windowsProcessDescendants } from '../../windows/windows-process-tree-identity'
+import {
+  windowsProcessDescendants,
+  type WindowsProcessIdentity
+} from '../../windows/windows-process-tree-identity'
+
+const SNAPSHOT_BEFORE_TERMINATE_MS = 3_000
+
+export type AdoptedWindowsRelay = {
+  windowsRootIdentity: WindowsProcessIdentity | null
+  /** True once this relay's job was terminated, which may orphan breakaway descendants. */
+  windowsExternalKill: () => boolean
+}
 
 type HeldJob = {
   job: WindowsKillOnCloseJob
@@ -15,6 +26,8 @@ type HeldJob = {
   owned: boolean
   /** Captured once registered so shutdown still knows a relay's state after `relays.clear()`. */
   relay: RelayView | undefined
+  snapshotBeforeTerminate?: () => Promise<void> | undefined
+  settling?: boolean
 }
 
 /** What these jobs read of the host's relays. */
@@ -24,6 +37,7 @@ type RelayView = {
   readonly closeRequested: boolean
   readonly closeState?: {
     readonly closing: boolean
+    readonly treeCloseUnproven?: boolean
     waitForClose(): Promise<void>
     endOwnedTree?: () => boolean
   }
@@ -81,17 +95,22 @@ export class ProviderRelayWindowsJobs {
     job: WindowsKillOnCloseJob,
     managed: ManagedProviderProcess,
     log: (event: string, details?: Record<string, unknown>) => void
-  ): void {
+  ): AdoptedWindowsRelay {
     // One subscription per agent, however often a refused client asks again.
     void managed.exitPromise.then(() => {
       for (const waiter of this.exitWaiters) {
         waiter(relayId)
       }
     })
+    // Read while libuv still holds the root's handle, so this is its own creation time.
+    const rootPid = managed.child.pid
+    const rootBorn = rootPid === undefined ? null : readWindowsProcessCreationTime(rootPid)
+    const rootIdentity =
+      rootPid !== undefined && rootBorn !== null ? { pid: rootPid, born: rootBorn } : null
     if (job.unassigned) {
       this.refuse()
-      log('relay-unowned', { relayId, pid: managed.child.pid })
-      return
+      log('relay-unowned', { relayId, pid: rootPid })
+      return { windowsRootIdentity: rootIdentity, windowsExternalKill: () => job.terminated }
     }
     const held: HeldJob = {
       job,
@@ -105,23 +124,25 @@ export class ProviderRelayWindowsJobs {
         held.relay ??= this.relays.get(relayId)
       })
     }
-    // Read while libuv still holds the root's handle, so this is its own creation time.
-    const rootPid = managed.child.pid
-    const rootBorn =
-      held.owned || rootPid === undefined ? null : readWindowsProcessCreationTime(rootPid)
-    if (rootPid !== undefined && rootBorn !== null) {
-      void this.catchUp(relayId, job, rootPid, rootBorn, log)
+    if (!held.owned && rootIdentity) {
+      void this.catchUp(relayId, job, rootIdentity.pid, rootIdentity.born, log)
     }
     // Preserve descendants as soon as the root exits naturally, so a later daemon crash or stop
     // cannot end them; an explicit close still terminates the whole job.
     void managed.exitPromise.then(() => this.settleExitedJob(relayId, held))
+    return { windowsRootIdentity: rootIdentity, windowsExternalKill: () => job.terminated }
   }
 
   /** Associates the relay created right after `adopt` before any later `relays.clear()`. */
-  bindRelay(relayId: string, relay: RelayView): void {
+  bindRelay(
+    relayId: string,
+    relay: RelayView,
+    snapshotBeforeTerminate?: () => Promise<void> | undefined
+  ): void {
     const held = this.held.get(relayId)
     if (held) {
       held.relay = relay
+      held.snapshotBeforeTerminate = snapshotBeforeTerminate
       if (relay.closeState) {
         relay.closeState.endOwnedTree = () => this.endExited(relayId)
       }
@@ -129,7 +150,7 @@ export class ProviderRelayWindowsJobs {
   }
 
   private settleExitedJob(relayId: string, held: HeldJob): void {
-    if (this.held.get(relayId) !== held) {
+    if (this.held.get(relayId) !== held || held.settling) {
       return
     }
     const relay = held.relay ?? this.relays.get(relayId)
@@ -137,6 +158,22 @@ export class ProviderRelayWindowsJobs {
     if (relay?.closeRequested !== false && relay?.closeState?.closing) {
       void relay.closeState.waitForClose().then(() => this.settleExitedJob(relayId, held))
       return
+    }
+    // Give an unproven close one bounded spawn-identity snapshot before TerminateJobObject can orphan breakaway children.
+    if (relay?.closeRequested !== false && relay?.closeState?.treeCloseUnproven) {
+      const pending = held.snapshotBeforeTerminate?.()
+      if (pending) {
+        held.settling = true
+        void waitAtMost(pending, SNAPSHOT_BEFORE_TERMINATE_MS).then(() => {
+          held.settling = false
+          if (this.held.get(relayId) !== held) {
+            return
+          }
+          this.held.delete(relayId)
+          this.end(relayId, held)
+        })
+        return
+      }
     }
     this.held.delete(relayId)
     if (relay?.closeRequested !== false) {

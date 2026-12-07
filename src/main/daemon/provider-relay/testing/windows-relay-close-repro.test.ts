@@ -17,9 +17,11 @@ type OsBoundary = {
   tableUnreadable: boolean
   /** False: the job can't take the root, so nothing owns its tree. */
   jobTakesRoot: boolean
+  inJob: ((pid: number) => boolean | null) | null
   /** taskkill /T /F's report; null reports the tree terminated. */
   taskkill: (() => boolean) | null
   onTableRead: (() => void) | null
+  failTableReads: number
   /** Pids TerminateProcess was asked to end. */
   terminated: number[]
   /** Pids whose TerminateProcess is denied. */
@@ -36,8 +38,10 @@ const osBoundary = vi.hoisted((): OsBoundary => ({
   tableReads: 0,
   tableUnreadable: false,
   jobTakesRoot: true,
+  inJob: null,
   taskkill: null,
   onTableRead: null,
+  failTableReads: 0,
   terminated: [],
   unkillable: [],
   spawned: null
@@ -47,7 +51,8 @@ vi.mock('../../../windows/windows-job-object', () => ({
   windowsJobObjectApi: () => ({
     createKillOnCloseJob: () => ({ id: 'win-job-1' }),
     assignProcessToJob: () => osBoundary.jobTakesRoot,
-    isProcessInJob: () => true,
+    isProcessInJob: (_job: unknown, pid: number) =>
+      osBoundary.inJob ? osBoundary.inJob(pid) : true,
     terminateJob: () => {
       osBoundary.terminatedJobs += 1
       return true
@@ -69,6 +74,10 @@ vi.mock('../../../windows/windows-process-table', () => ({
     await new Promise((resolve) => setImmediate(resolve))
     if (osBoundary.tableUnreadable) {
       throw new Error('windows process table timed out')
+    }
+    if (osBoundary.failTableReads > 0) {
+      osBoundary.failTableReads -= 1
+      throw new Error('windows process table unavailable')
     }
     return [...osBoundary.processTable]
   }
@@ -159,8 +168,10 @@ afterEach(async () => {
   osBoundary.tableReads = 0
   osBoundary.tableUnreadable = false
   osBoundary.jobTakesRoot = true
+  osBoundary.inJob = null
   osBoundary.taskkill = null
   osBoundary.onTableRead = null
+  osBoundary.failTableReads = 0
   osBoundary.terminated = []
   osBoundary.unkillable = []
   osBoundary.spawned = null
@@ -480,6 +491,137 @@ describe('Windows relay forced close when taskkill cannot report the tree termin
     expect(await forceClose(host, relayId)).toBe(true)
     expect(taskkills).toBe(0)
     expect(osBoundary.terminated).toEqual([BASH.pid, SLEEP.pid])
+    await host.dispose()
+  })
+
+  const flushTurns = async (n = 1): Promise<void> => {
+    for (let i = 0; i < n; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+  }
+  const makeExitedReaper = (windowsExternalKill?: () => boolean) =>
+    createClaudeChildTreeReaper(
+      { pid: ROOT_PID, kill: () => true },
+      {
+        site: 'test-late',
+        platform: 'win32',
+        exited: () => true,
+        windowsRootExit: Promise.resolve(),
+        windowsRootIdentity: { pid: ROOT_PID, born: ROOT_BORN },
+        windowsExternalKill
+      }
+    )
+
+  it('recovers via late snapshot when the root exits before initial snapshot, ending and verifying breakaway children', async () => {
+    const { host, relayId } = await spawnRelay()
+    await flushTurns()
+    osBoundary.taskkill = () => false
+    osBoundary.onTableRead = () => {
+      osBoundary.onTableRead = null
+      osBoundary.processTable = [SELF, BASH, SLEEP]
+      osBoundary.spawned?.kill()
+      osBoundary.failTableReads = 1
+    }
+
+    expect(await forceClose(host, relayId)).toBe(true)
+    expect(osBoundary.terminated).toEqual([BASH.pid, SLEEP.pid])
+    expect(host.list([relayId]).relays).toEqual([])
+    await host.dispose()
+  })
+
+  it('refuses late snapshot after taskkill ran without a pre-kill snapshot', async () => {
+    osBoundary.inJob = (pid) => (pid === SLEEP.pid ? null : true)
+    const { host, relayId } = await spawnRelay()
+    await flushTurns()
+    osBoundary.processTable = [SELF, ROOT, { ...BASH, creationTimeMs: undefined }, SLEEP]
+    osBoundary.taskkill = () => {
+      osBoundary.processTable = [SELF, SLEEP]
+      return false
+    }
+
+    expect(await forceClose(host, relayId)).toBe(false)
+    expect(await host.close(relayId, undefined)).toBe(false)
+    expect(host.list([relayId]).relays[0]?.treeCloseUnproven).toBe(true)
+    expect(host.list([relayId]).relays[0]?.treeCloseRetryable).toBeUndefined()
+    expect(osBoundary.terminated).toEqual([])
+    await host.dispose()
+  })
+
+  it('refuses late snapshot on root PID reuse and never kills a stranger tree', async () => {
+    const stranger = { pid: 9_009, ppid: ROOT_PID, name: 'stranger.exe', creationTimeMs: 5_001 }
+    const cases = [
+      // Reusing holder still alive, then exits leaving its child behind.
+      [
+        [SELF, { pid: ROOT_PID, ppid: 4, name: 'svchost.exe', creationTimeMs: 5_000 }, stranger],
+        [SELF, stranger]
+      ],
+      // Reuser spawned a child after root exit and exited before the first late read.
+      [[SELF, { ...stranger, creationTimeMs: Date.now() + 5_000 }], [SELF]],
+      // Missing creationTimeMs on a root-parented row also latches reuse.
+      [[SELF, { pid: 9_010, ppid: ROOT_PID, name: 'stranger.exe' }], [SELF]]
+    ]
+    for (const [firstTable, secondTable] of cases) {
+      const reaper = makeExitedReaper()
+      osBoundary.processTable = firstTable
+      expect(await reaper.reap()).toBe('unverifiable')
+      expect(osBoundary.terminated).toEqual([])
+      osBoundary.processTable = secondTable
+      expect(await reaper.reap()).toBe('unverifiable')
+      expect(osBoundary.terminated).toEqual([])
+    }
+  })
+
+  it('refuses late snapshot if the job terminates mid-read', async () => {
+    let killed = false
+    const reaper = makeExitedReaper(() => killed)
+    osBoundary.processTable = [SELF, BASH, SLEEP]
+    osBoundary.onTableRead = () => {
+      osBoundary.onTableRead = null
+      killed = true
+    }
+
+    expect(await reaper.reap()).toBe('unverifiable')
+    expect(osBoundary.terminated).toEqual([])
+  })
+
+  it('snapshots before job termination after a transient table failure so a later close succeeds', async () => {
+    const { host, relayId } = await spawnRelay()
+    await flushTurns()
+    osBoundary.onTableRead = () => {
+      osBoundary.onTableRead = null
+      osBoundary.processTable = [SELF, BASH, SLEEP]
+      osBoundary.spawned?.kill()
+      osBoundary.failTableReads = 2
+    }
+
+    expect(await forceClose(host, relayId)).toBe(false)
+    await flushTurns(2)
+    // Simulate TerminateJobObject ending in-job BASH while breakaway SLEEP survived.
+    osBoundary.processTable = [SELF, SLEEP]
+
+    expect(await host.close(relayId, undefined)).toBe(true)
+    expect(osBoundary.terminated).toEqual([SLEEP.pid])
+    expect(host.list([relayId]).relays).toEqual([])
+    await host.dispose()
+  })
+
+  it('refuses late snapshot on retry when the pre-terminate snapshot also fails', async () => {
+    osBoundary.inJob = (pid) => (pid === SLEEP.pid ? null : true)
+    const { host, relayId } = await spawnRelay()
+    await flushTurns()
+    osBoundary.onTableRead = () => {
+      osBoundary.onTableRead = null
+      osBoundary.processTable = [SELF, SLEEP]
+      osBoundary.spawned?.kill()
+      osBoundary.failTableReads = 3
+    }
+
+    expect(await forceClose(host, relayId)).toBe(false)
+    await flushTurns(2)
+    expect(await host.close(relayId, undefined)).toBe(false)
+    expect(host.list([relayId]).relays[0]?.treeCloseUnproven).toBe(true)
+    expect(host.list([relayId]).relays[0]?.treeCloseRetryable).toBeUndefined()
+    expect(osBoundary.terminated).toEqual([])
     await host.dispose()
   })
 })

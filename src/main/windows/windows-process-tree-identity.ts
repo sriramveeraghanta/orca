@@ -48,18 +48,49 @@ export function windowsProcessDescendants(
   return strict && unknownChild ? null : found
 }
 
+export type WindowsTreeSnapshotFailureReason =
+  | 'table-unreadable'
+  | 'root-pid-reused'
+  | 'ambiguous-descendant'
+
+export type WindowsTreeSnapshotResult =
+  | { snapshot: WindowsProcessTreeSnapshot; reason?: undefined }
+  | { snapshot: null; reason: WindowsTreeSnapshotFailureReason }
+
+/** Snapshots descendants of a known `(pid, born)` identity; fails closed on unreadable table, PID reuse, or unknown age. */
+export async function snapshotWindowsProcessTreeByIdentity(
+  root: WindowsProcessIdentity,
+  rootExitedAtMs?: number
+): Promise<WindowsTreeSnapshotResult> {
+  const rows = await readWindowsProcessIdentityTableFresh().catch(() => null)
+  if (!rows) {
+    return { snapshot: null, reason: 'table-unreadable' }
+  }
+  const rootReused = rows.some(
+    (row) =>
+      (row.pid === root.pid && row.creationTimeMs !== root.born) ||
+      (rootExitedAtMs !== undefined &&
+        row.ppid === root.pid &&
+        (row.creationTimeMs === undefined || row.creationTimeMs > rootExitedAtMs))
+  )
+  if (rootReused) {
+    return { snapshot: null, reason: 'root-pid-reused' }
+  }
+  const members = windowsProcessDescendants(rows, root, true)
+  return members
+    ? { snapshot: { root, members } }
+    : { snapshot: null, reason: 'ambiguous-descendant' }
+}
+
 /** Call while the root's handle is held, so its pid is still its own. Null when unreadable. */
 export async function snapshotWindowsProcessTree(
   rootPid: number
 ): Promise<WindowsProcessTreeSnapshot | null> {
-  const rootBorn = readWindowsProcessCreationTime(rootPid)
-  if (rootBorn === null) {
+  const born = readWindowsProcessCreationTime(rootPid)
+  if (born === null) {
     return null
   }
-  const root = { pid: rootPid, born: rootBorn }
-  const rows = await readWindowsProcessIdentityTableFresh().catch(() => null)
-  const members = rows && windowsProcessDescendants(rows, root, true)
-  return members ? { root, members } : null
+  return (await snapshotWindowsProcessTreeByIdentity({ pid: rootPid, born })).snapshot
 }
 
 /** Ends each member still running as itself, as taskkill /T would; the verify sees its later children. */
@@ -116,4 +147,160 @@ export async function verifyWindowsProcessTreeGone(
     }
   }
   return verdict
+}
+
+type WindowsTreeLateSnapshotReason =
+  | WindowsTreeSnapshotFailureReason
+  | 'killed-without-snapshot'
+  | 'root-identity-missing'
+  | 'recovered'
+  | 'members-still-live'
+  | 'verify-unverifiable'
+
+const LATE_VERDICT_REASON: Record<DescendantTreeVerdict, WindowsTreeLateSnapshotReason> = {
+  exited: 'recovered',
+  live: 'members-still-live',
+  unverifiable: 'verify-unverifiable'
+}
+
+export type WindowsTreeTrackerDeps = {
+  site: string
+  exited: () => boolean
+  rootExit: Promise<void>
+  waitForRootExit: () => Promise<void>
+  rootIdentity?: WindowsProcessIdentity | null
+  externalKill?: () => boolean
+  log?: (event: string, details?: Record<string, unknown>) => void
+}
+
+/** Tracks a Windows tree snapshot across forced reaps; like verifyWindowsProcessTreeGone, a late snapshot cannot see grandchildren whose parent already exited. */
+export function createWindowsProcessTreeTracker(deps: WindowsTreeTrackerDeps) {
+  let snapshot: WindowsProcessTreeSnapshot | null | undefined
+  let killedWithoutSnapshot = false
+  let rootPidReused = false
+  let rootExitedAtMs: number | null = null
+  let lateCapture: Promise<void> | null = null
+  let pendingLateLog = false
+
+  void deps.rootExit.then(() => {
+    rootExitedAtMs ??= Date.now()
+  })
+
+  const rootIdentityFor = (rootPid: number): WindowsProcessIdentity | null =>
+    deps.rootIdentity && deps.rootIdentity.pid === rootPid ? deps.rootIdentity : null
+  const killedBeforeSnapshot = (): boolean =>
+    killedWithoutSnapshot || deps.externalKill?.() === true
+
+  const logLate = (
+    pid: number,
+    outcome: DescendantTreeVerdict,
+    reason: WindowsTreeLateSnapshotReason,
+    memberCount?: number
+  ): void =>
+    deps.log?.('windows-tree-late-snapshot', {
+      site: deps.site,
+      pid,
+      outcome,
+      reason,
+      ...(memberCount !== undefined ? { memberCount } : {})
+    })
+
+  const startLateCapture = (root: WindowsProcessIdentity): Promise<void> =>
+    (lateCapture ??= (async () => {
+      try {
+        if (rootExitedAtMs === null) {
+          await deps.waitForRootExit()
+          rootExitedAtMs ??= Date.now()
+        }
+        const captured = killedBeforeSnapshot()
+          ? null
+          : await snapshotWindowsProcessTreeByIdentity(root, rootExitedAtMs)
+        if (!captured || killedBeforeSnapshot()) {
+          logLate(root.pid, 'unverifiable', 'killed-without-snapshot')
+          return
+        }
+        if (!captured.snapshot) {
+          rootPidReused ||= captured.reason === 'root-pid-reused'
+          logLate(root.pid, 'unverifiable', captured.reason)
+          return
+        }
+        snapshot = captured.snapshot
+        pendingLateLog = true
+      } finally {
+        lateCapture = null
+      }
+    })())
+
+  return {
+    async snapshotBeforeKill(rootPid: number): Promise<void> {
+      if (snapshot !== undefined) {
+        return
+      }
+      const root = rootIdentityFor(rootPid)
+      if (!root) {
+        snapshot = await snapshotWindowsProcessTree(rootPid)
+        return
+      }
+      const captured = await snapshotWindowsProcessTreeByIdentity(root)
+      rootPidReused ||= captured.reason === 'root-pid-reused'
+      snapshot = captured.snapshot
+    },
+    markKillAttempted(): void {
+      killedWithoutSnapshot ||= !snapshot
+    },
+    /** Takes one spawn-identity snapshot before an external job kill; undefined when already captured or ineligible. */
+    captureLateSnapshot(rootPid: number): Promise<void> | undefined {
+      const root =
+        snapshot || !deps.exited() || killedBeforeSnapshot() || rootPidReused
+          ? null
+          : rootIdentityFor(rootPid)
+      return root ? startLateCapture(root) : undefined
+    },
+    /** True once the root exited with no snapshot and no late snapshot can ever be admitted. */
+    isUnobservable(rootPid: number | undefined): boolean {
+      if (!deps.exited() || snapshot) {
+        return false
+      }
+      return (
+        killedBeforeSnapshot() ||
+        rootPidReused ||
+        rootPid === undefined ||
+        !rootIdentityFor(rootPid)
+      )
+    },
+    async verifyGone(rootPid: number): Promise<DescendantTreeVerdict> {
+      if (!snapshot) {
+        if (!deps.exited()) {
+          return 'unverifiable'
+        }
+        const root = rootIdentityFor(rootPid)
+        const refused: WindowsTreeLateSnapshotReason | null = killedBeforeSnapshot()
+          ? 'killed-without-snapshot'
+          : !root
+            ? 'root-identity-missing'
+            : rootPidReused
+              ? 'root-pid-reused'
+              : null
+        if (refused || !root) {
+          logLate(rootPid, 'unverifiable', refused ?? 'root-identity-missing')
+          return 'unverifiable'
+        }
+        await startLateCapture(root)
+        if (!snapshot) {
+          return 'unverifiable'
+        }
+      }
+      terminateWindowsProcessTreeMembers(snapshot)
+      // Node reports a just-terminated root's exit asynchronously.
+      await deps.waitForRootExit()
+      const verdict: DescendantTreeVerdict = deps.exited()
+        ? await verifyWindowsProcessTreeGone(snapshot)
+        : 'unverifiable'
+      if (pendingLateLog) {
+        pendingLateLog = false
+        logLate(rootPid, verdict, LATE_VERDICT_REASON[verdict], snapshot.members.length)
+      }
+      return verdict
+    }
+  }
 }

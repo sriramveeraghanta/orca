@@ -144,22 +144,22 @@ export class ProviderRelayHost {
         ...(job ? { spawnImpl: job.spawn } : {})
       }
     )
-    if (job) {
-      this.windowsJobs.adopt(relayId, job, managed, this.options.log)
-    }
     const finishSpawn = observeProviderRelaySpawn(managed)
+    // A command the agent moved to its own process group must not outlive a close.
+    const tree = reaper(managed.child, {
+      site: 'daemon-provider-relay-close',
+      exited: () => managed.rootVerdict === 'exited',
+      supervised: managed.supervised,
+      windowsRootExit: managed.exitPromise,
+      ...(job ? this.windowsJobs.adopt(relayId, job, managed, this.options.log) : {}),
+      log: (event, details) => this.options.log(event, { relayId, ...details })
+    })
     const relay = new ProviderRelay({
       relayId,
       chatKey,
       agent: typeof agent === 'string' && agent.length <= MAX_CHAT_KEY_CHARS ? agent : null,
       managed,
-      // A command the agent moved to its own process group must not outlive a close.
-      tree: reaper(managed.child, {
-        site: 'daemon-provider-relay-close',
-        exited: () => managed.rootVerdict === 'exited',
-        supervised: managed.supervised,
-        windowsRootExit: managed.exitPromise
-      }),
+      tree,
       spoolPath: join(directory, `${relayId}.ndjson`),
       log: this.options.log,
       onSettled: () => {
@@ -182,7 +182,7 @@ export class ProviderRelayHost {
     relay.idleStopPolicy.configure(readProviderRelayDetachPolicy(policy))
     relay.pending.kept.configure(keep)
     this.relays.set(relayId, this.byChat.add(relay))
-    this.windowsJobs.bindRelay(relayId, relay)
+    this.windowsJobs.bindRelay(relayId, relay, tree.snapshotBeforeExternalKill)
     if (spec.spawnFence) {
       this.cap.spawned(relay)
     }
