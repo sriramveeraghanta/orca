@@ -153,12 +153,12 @@ type WindowsTreeLateSnapshotReason =
   | WindowsTreeSnapshotFailureReason
   | 'killed-without-snapshot'
   | 'root-identity-missing'
-  | 'recovered'
+  | 'members-verified-gone'
   | 'members-still-live'
   | 'verify-unverifiable'
 
 const LATE_VERDICT_REASON: Record<DescendantTreeVerdict, WindowsTreeLateSnapshotReason> = {
-  exited: 'recovered',
+  exited: 'members-verified-gone',
   live: 'members-still-live',
   unverifiable: 'verify-unverifiable'
 }
@@ -173,9 +173,11 @@ export type WindowsTreeTrackerDeps = {
   log?: (event: string, details?: Record<string, unknown>) => void
 }
 
-/** Tracks a Windows tree snapshot across forced reaps; like verifyWindowsProcessTreeGone, a late snapshot cannot see grandchildren whose parent already exited. */
+/** Tracks a Windows tree snapshot across forced reaps; a late snapshot cleans up reachable members and detects live ones, but cannot prove the whole tree exited. */
 export function createWindowsProcessTreeTracker(deps: WindowsTreeTrackerDeps) {
   let snapshot: WindowsProcessTreeSnapshot | null | undefined
+  let snapshotIsLate = false
+  let lateMembersVerifiedGone = false
   let killedWithoutSnapshot = false
   let rootPidReused = false
   let rootExitedAtMs: number | null = null
@@ -225,6 +227,8 @@ export function createWindowsProcessTreeTracker(deps: WindowsTreeTrackerDeps) {
           return
         }
         snapshot = captured.snapshot
+        snapshotIsLate = true
+        lateMembersVerifiedGone = false
         pendingLateLog = true
       } finally {
         lateCapture = null
@@ -256,10 +260,13 @@ export function createWindowsProcessTreeTracker(deps: WindowsTreeTrackerDeps) {
           : rootIdentityFor(rootPid)
       return root ? startLateCapture(root) : undefined
     },
-    /** True once the root exited with no snapshot and no late snapshot can ever be admitted. */
+    /** True once the root exited and no remaining snapshot/verification can prove the whole tree. */
     isUnobservable(rootPid: number | undefined): boolean {
-      if (!deps.exited() || snapshot) {
+      if (!deps.exited()) {
         return false
+      }
+      if (snapshot) {
+        return snapshotIsLate && lateMembersVerifiedGone
       }
       return (
         killedBeforeSnapshot() ||
@@ -293,12 +300,18 @@ export function createWindowsProcessTreeTracker(deps: WindowsTreeTrackerDeps) {
       terminateWindowsProcessTreeMembers(snapshot)
       // Node reports a just-terminated root's exit asynchronously.
       await deps.waitForRootExit()
-      const verdict: DescendantTreeVerdict = deps.exited()
+      const rawVerdict: DescendantTreeVerdict = deps.exited()
         ? await verifyWindowsProcessTreeGone(snapshot)
         : 'unverifiable'
+      // A late walk misses grandchildren whose parent already exited, so it cannot prove full exit.
+      const verdict: DescendantTreeVerdict =
+        snapshotIsLate && rawVerdict === 'exited' ? 'unverifiable' : rawVerdict
+      if (snapshotIsLate) {
+        lateMembersVerifiedGone = rawVerdict === 'exited'
+      }
       if (pendingLateLog) {
         pendingLateLog = false
-        logLate(rootPid, verdict, LATE_VERDICT_REASON[verdict], snapshot.members.length)
+        logLate(rootPid, verdict, LATE_VERDICT_REASON[rawVerdict], snapshot.members.length)
       }
       return verdict
     }
